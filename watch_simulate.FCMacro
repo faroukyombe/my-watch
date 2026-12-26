@@ -1,0 +1,114 @@
+import math, re, time
+import FreeCAD as App
+
+SPEED = 1.0          
+BALANCE_HZ = 3.0     
+BALANCE_SWING = 270  
+
+C = (0.0, 0.0)
+B = (-2.7704, 7.6115)
+T = (4.6971, -4.8476)
+F = (0.0, -8.5)
+E = (-4.4, -8.5)
+P = (-5.6679, -5.7811)
+BAL = (-7.5033, -3.1598)
+MW = (2.2981, 1.9284)
+
+TRAIN = [
+    ("barrel",  B,  1/28800,  ["barrel"]),
+    ("center",  C, -1/3600,   ["center_arbor", "center_pinion", "center_wheel", "cannon_pinion", "minute_hand"]),
+    ("third",   T,  8/3600,   ["third_arbor", "third_pinion", "third_wheel"]),
+    ("fourth",  F, -1/60,     ["fourth_arbor", "fourth_pinion", "fourth_wheel", "running_seconds_hand"]),
+    ("escape",  E,  9/60,     ["escape_arbor", "escape_pinion", "escape_wheel"]),
+    ("minute",  MW, 1/10800,  ["minute_wheel"]),
+    ("hour",    C, -1/43200,  ["hour_wheel", "hour_hand"]),
+]
+BALANCE = (BAL, ["balance_wheel", "timing_screws", "balance_staff", "roller"])
+PALLET = (P, ["pallet_fork", "pallet_stone_1", "pallet_stone_2"])
+
+
+def angles(seconds, real_seconds):
+    """Angle in degrees of every moving part."""
+    out = {}
+    for _, axis, tps, names in TRAIN:
+        for n in names:
+            out[n] = (axis, 360.0 * tps * seconds)
+    swing = math.sin(2 * math.pi * BALANCE_HZ * real_seconds)
+    for n in BALANCE[1]:
+        out[n] = (BALANCE[0], BALANCE_SWING * swing)
+    for n in PALLET[1]:
+        out[n] = (PALLET[0], 5.0 * math.tanh(6 * swing))
+    return out
+
+
+def find_objects(doc, names):
+    """Outermost object for each part name (STEP import can nest or number them)."""
+    def key(obj):
+        for n in names:
+            if re.match(re.escape(n) + r"(_part)?\d{0,3}$", obj.Label):
+                return n
+        return None
+    found = {}
+    for obj in doc.Objects:
+        n = key(obj)
+        if n and hasattr(obj, "Placement") and not any(key(p) == n for p in obj.InListRecursive):
+            found.setdefault(n, []).append(obj)
+    return found
+
+
+def main():
+    import FreeCADGui as Gui
+    try:
+        from PySide import QtCore
+    except ImportError:
+        from PySide2 import QtCore
+
+    win = Gui.getMainWindow()
+    old = getattr(win, "_watch_sim", None)
+    if old:                                   
+        timer, start = old
+        timer.stop()
+        for obj, base in start:
+            obj.Placement = base
+        win._watch_sim = None
+        App.Console.PrintMessage("Watch animation stopped.\n")
+        return
+
+    doc = App.ActiveDocument
+    if doc is None:
+        App.Console.PrintError("Open faceted_watch.step first.\n")
+        return
+    wanted = list(angles(0, 0))
+    found = find_objects(doc, wanted)
+    missing = [n for n in wanted if n not in found]
+    if missing:
+        App.Console.PrintWarning("Parts not found: %s\n" % ", ".join(missing))
+    if not found:
+        return
+
+    items = []
+    for name, objs in found.items():
+        for obj in objs:
+            base = App.Placement(obj.Placement)
+            parent = obj.getGlobalPlacement().multiply(base.inverse())
+            items.append((name, obj, base, parent))
+
+    t0 = time.time()
+
+    def tick():
+        real = time.time() - t0
+        pose = angles(real * SPEED, real)
+        for name, obj, base, parent in items:
+            (x, y), deg = pose[name]
+            turn = App.Placement(App.Vector(0, 0, 0), App.Rotation(App.Vector(0, 0, 1), deg), App.Vector(x, y, 0))
+            obj.Placement = parent.inverse().multiply(turn).multiply(parent).multiply(base)
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(tick)
+    timer.start(33)
+    win._watch_sim = (timer, [(o, b) for _, o, b, _ in items])
+    App.Console.PrintMessage("Watch animation running. Run the macro again to stop.\n")
+
+
+if App.GuiUp:
+    main()
